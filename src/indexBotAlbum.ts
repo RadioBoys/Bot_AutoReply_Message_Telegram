@@ -1,12 +1,205 @@
 import { Pool } from 'pg';
-import { Telegraf, Context } from 'telegraf';
+import { Telegraf, Telegram, Context } from 'telegraf';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import express from 'express';
+import https from 'https';
+import dns from 'dns';
+import { Readable } from 'stream';
 
 dotenv.config();
 
-const bot = new Telegraf<NyanContext>(process.env.BOT_TOKEN as string);
+// Ưu tiên IPv4 ở tầng DNS để tránh lỗi ETIMEDOUT do IPv6 trên AWS EC2 Ubuntu
+if (typeof dns.setDefaultResultOrder === 'function') {
+    dns.setDefaultResultOrder('ipv4first');
+}
+
+// Cấu hình HTTPS Agent ép IPv4 và giới hạn timeout socket thay vì treo mặc định 500s
+const telegramHttpsAgent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 10000,
+    maxSockets: 50,
+    maxFreeSockets: 10,
+    timeout: 25000,
+    family: 4,
+});
+
+const RETRYABLE_ERROR_CODES = new Set([
+    'ETIMEDOUT',
+    'ESOCKETTIMEDOUT',
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'EAI_AGAIN',
+    'ENOTFOUND',
+    'EPIPE',
+    'ENETUNREACH',
+    'EHOSTUNREACH',
+    'ECONNABORTED',
+    'UND_ERR_CONNECT_TIMEOUT',
+    'UND_ERR_SOCKET',
+]);
+
+function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getTelegramErrorCode(err: any): number | null {
+    const code = err?.response?.error_code ?? err?.code;
+    return typeof code === 'number' ? code : null;
+}
+
+function isPermanentTelegramError(err: any): boolean {
+    const httpCode = getTelegramErrorCode(err);
+    // 400 Bad Request, 401 Unauthorized, 403 Forbidden (chặn bot/xóa TK), 404 Not Found, 409 Conflict
+    return httpCode !== null && httpCode >= 400 && httpCode < 500 && httpCode !== 429 && httpCode !== 408;
+}
+
+function isRetryableTelegramError(err: any): boolean {
+    if (!err) return false;
+    if (isPermanentTelegramError(err)) return false;
+
+    const httpCode = getTelegramErrorCode(err);
+    if (httpCode === 429 || httpCode === 408 || (httpCode !== null && httpCode >= 500)) {
+        return true;
+    }
+
+    const sysCode = String(err?.code || err?.errno || err?.cause?.code || '');
+    if (RETRYABLE_ERROR_CODES.has(sysCode)) return true;
+
+    if (
+        err?.name === 'FetchError' ||
+        err?.name === 'AbortError' ||
+        err?.type === 'system' ||
+        err?.type === 'request-timeout'
+    ) {
+        return true;
+    }
+
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+        msg.includes('etimedout') ||
+        msg.includes('timed out') ||
+        msg.includes('timeout') ||
+        msg.includes('econnreset') ||
+        msg.includes('socket hang up') ||
+        msg.includes('network')
+    );
+}
+
+function getRetryAfterMs(err: any): number | null {
+    const retryAfter = err?.response?.parameters?.retry_after ?? err?.parameters?.retry_after;
+    if (typeof retryAfter === 'number' && retryAfter > 0) {
+        return retryAfter * 1000;
+    }
+    return null;
+}
+
+function formatTelegramError(err: any): string {
+    const httpCode = getTelegramErrorCode(err);
+    const description = err?.response?.description || err?.description;
+    if (httpCode && description) {
+        return `Telegram ${httpCode}: ${description}`;
+    }
+    const sysCode = err?.code || err?.errno || err?.name || 'UNKNOWN';
+    const msg = err?.message || String(err);
+    return `[${sysCode}] ${msg}`.slice(0, 500);
+}
+
+function payloadContainsStream(value: any): boolean {
+    if (!value || typeof value !== 'object') return false;
+    if (value instanceof Readable || (typeof value.pipe === 'function' && typeof value.read === 'function')) {
+        return true;
+    }
+    if (Array.isArray(value)) {
+        return value.some(payloadContainsStream);
+    }
+    for (const key of Object.keys(value)) {
+        if (payloadContainsStream(value[key])) return true;
+    }
+    return false;
+}
+
+// Bọc Telegram.prototype.callApi để áp dụng retry cho cả bot.telegram lẫn ctx.reply / ctx.telegram
+const rawTelegramCallApi = Telegram.prototype.callApi as (
+    this: any,
+    method: string,
+    payload: any,
+    extra?: any
+) => Promise<any>;
+
+(Telegram.prototype as any).callApi = async function patchedCallApi(
+    this: any,
+    method: string,
+    payload: any,
+    extra: any = {}
+) {
+    // getUpdates dùng long-polling 50s và Polling của Telegraf đã có vòng retry riêng
+    if (method === 'getUpdates') {
+        return rawTelegramCallApi.call(this, method, payload, extra);
+    }
+
+    const isLowPriority =
+        method === 'deleteMessage' || method === 'answerCallbackQuery' || method === 'sendChatAction';
+    const isMediaMethod =
+        method === 'sendPhoto' ||
+        method === 'sendVideo' ||
+        method === 'sendDocument' ||
+        method === 'sendAudio' ||
+        method === 'sendMediaGroup';
+
+    const maxAttempts = payloadContainsStream(payload) ? 1 : isLowPriority ? 2 : 5;
+    const attemptTimeoutMs = isMediaMethod ? 90000 : 25000;
+    const callerSignal = extra?.signal;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const controller = new AbortController();
+        const onCallerAbort = () => controller.abort();
+
+        if (callerSignal) {
+            if (callerSignal.aborted) {
+                controller.abort();
+            } else if (typeof callerSignal.addEventListener === 'function') {
+                callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+            }
+        }
+
+        const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
+
+        try {
+            return await rawTelegramCallApi.call(this, method, payload, {
+                ...extra,
+                signal: controller.signal,
+            });
+        } catch (err: any) {
+            if (callerSignal?.aborted) {
+                throw err;
+            }
+
+            if (attempt >= maxAttempts || !isRetryableTelegramError(err)) {
+                throw err;
+            }
+
+            const retryAfterMs = getRetryAfterMs(err);
+            const backoffMs = retryAfterMs ?? Math.min(8000, 1000 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 300);
+            console.warn(
+                `[Telegram Retry] ${method} gặp lỗi (${formatTelegramError(err)}). Thử lại lần ${attempt + 1}/${maxAttempts} sau ${(backoffMs / 1000).toFixed(1)}s...`
+            );
+            await sleep(backoffMs);
+        } finally {
+            clearTimeout(timer);
+            if (callerSignal && typeof callerSignal.removeEventListener === 'function') {
+                callerSignal.removeEventListener('abort', onCallerAbort);
+            }
+        }
+    }
+};
+
+const bot = new Telegraf<NyanContext>(process.env.BOT_TOKEN as string, {
+    telegram: {
+        agent: telegramHttpsAgent,
+        attachmentAgent: telegramHttpsAgent,
+    },
+});
 const GROUP_NOTI_PAYMENT = process.env.GROUP_NOTI_PAYMENT ? Number(process.env.GROUP_NOTI_PAYMENT) : null;
 const adminAddingAlbum = new Set<number>();
 const adminEditingAlbum = new Set<number>();
@@ -89,10 +282,373 @@ async function loadAllAlbumsData() {
     }
 }
 
+type OutboxMessageKind = 'album_link' | 'payment_warn' | 'admin_report' | 'admin_tx_alert';
+
+const OUTBOX_POLL_INTERVAL_MS = 5000;
+const OUTBOX_MAX_BACKOFF_SECONDS = 180; // Tối đa 3 phút giữa các lần retry
+const OUTBOX_ADMIN_ALERT_RETRY_THRESHOLD = 5;
+
+let outboxWorkerTimer: NodeJS.Timeout | null = null;
+let isOutboxProcessing = false;
+
+async function initOutboxTable(): Promise<void> {
+    try {
+        await pool.query(`
+            CREATE TABLE IF NOT EXISTS telegram_outbox (
+                id SERIAL PRIMARY KEY,
+                chat_id BIGINT NOT NULL,
+                message_text TEXT NOT NULL,
+                extra_options JSONB NOT NULL DEFAULT '{}'::jsonb,
+                message_kind TEXT NOT NULL,
+                tracking_user_id BIGINT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                retry_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                admin_notified BOOLEAN NOT NULL DEFAULT FALSE,
+                next_retry_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                sent_at TIMESTAMPTZ
+            );
+        `);
+        await pool.query(`
+            CREATE INDEX IF NOT EXISTS idx_telegram_outbox_pending
+            ON telegram_outbox (status, next_retry_at);
+        `);
+        console.log('📬 Bảng telegram_outbox đã sẵn sàng trong PostgreSQL!');
+    } catch (error) {
+        console.error('❌ Lỗi khởi tạo bảng telegram_outbox:', error);
+    }
+}
+
+async function sendMessageSingleAttempt(
+    chatId: number,
+    text: string,
+    extra: Record<string, any> = {}
+): Promise<any> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    try {
+        return await rawTelegramCallApi.call(
+            bot.telegram,
+            'sendMessage',
+            { chat_id: chatId, text, ...extra },
+            { signal: controller.signal }
+        );
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function applyPostSendTracking(
+    messageKind: OutboxMessageKind,
+    trackingUserId: number | null,
+    messageId: number
+): Promise<void> {
+    if (!trackingUserId) return;
+    if (messageKind === 'album_link') {
+        await addAlbumLinkMessageId(trackingUserId, messageId);
+    } else if (messageKind === 'payment_warn') {
+        await addWarnMessageId(trackingUserId, messageId);
+        await addSystemMessageId(trackingUserId, messageId);
+    }
+}
+
+function escapeHtmlBasic(str: string): string {
+    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+async function notifyAdminOutboxIssue(params: {
+    outboxId: number | null;
+    chatId: number;
+    messageKind: OutboxMessageKind;
+    retryCount: number;
+    errorText: string;
+    isPermanent: boolean;
+}): Promise<boolean> {
+    if (!GROUP_NOTI_PAYMENT) return false;
+    // Tránh lặp vô hạn nếu bản thân tin nhắn bị lỗi là tin nhắn gửi tới nhóm admin
+    if (Number(params.chatId) === Number(GROUP_NOTI_PAYMENT)) return false;
+
+    const kindLabelMap: Record<OutboxMessageKind, string> = {
+        album_link: '🎁 Link Album sau thanh toán',
+        payment_warn: '⚠️ Cảnh báo chuyển khoản thiếu tiền',
+        admin_report: '📊 Báo cáo mua hàng Admin',
+        admin_tx_alert: '⚠️ Cảnh báo ngưỡng giao dịch',
+    };
+
+    const title = params.isPermanent
+        ? '❌ <b>KHÔNG THỂ GỬI TIN NHẮN CHO KHÁCH (LỖI VĨNH VIỄN)</b>'
+        : `🚨 <b>CẢNH BÁO: TIN NHẮN ĐÃ RETRY ${params.retryCount} LẦN CHƯA THÀNH CÔNG</b>`;
+
+    const statusLine = params.isPermanent
+        ? '🛑 Đã dừng gửi lại (khách có thể đã chặn bot 403 hoặc lỗi chat 400). Admin vui lòng kiểm tra và hỗ trợ thủ công!'
+        : '🔄 Bot vẫn đang tiếp tục tự động gửi lại cho đến khi thành công.';
+
+    const alertText =
+        `${title}\n\n` +
+        `📌 Loại tin nhắn: ${kindLabelMap[params.messageKind] || params.messageKind}\n` +
+        `🆔 Chat ID: <code>${params.chatId}</code>\n` +
+        (params.outboxId ? `🗂️ Outbox ID: <code>#${params.outboxId}</code>\n` : '') +
+        `🔁 Số lần thử: ${params.retryCount}\n` +
+        `⚠️ Lỗi gần nhất: <code>${escapeHtmlBasic(params.errorText)}</code>\n\n` +
+        statusLine;
+
+    try {
+        await sendMessageSingleAttempt(GROUP_NOTI_PAYMENT, alertText, { parse_mode: 'HTML' });
+        return true;
+    } catch (alertErr) {
+        console.error('[Outbox] Không thể gửi cảnh báo về nhóm Admin:', formatTelegramError(alertErr));
+        return false;
+    }
+}
+
+async function notifyAdminOutboxRecovered(params: {
+    outboxId: number;
+    chatId: number;
+    messageKind: OutboxMessageKind;
+    retryCount: number;
+}): Promise<void> {
+    if (!GROUP_NOTI_PAYMENT) return;
+    if (Number(params.chatId) === Number(GROUP_NOTI_PAYMENT)) return;
+
+    const text =
+        `✅ <b>ĐÃ GỬI LẠI THÀNH CÔNG TIN NHẮN BỊ KẸT!</b>\n\n` +
+        `🗂️ Outbox ID: <code>#${params.outboxId}</code>\n` +
+        `📌 Loại: <code>${escapeHtmlBasic(params.messageKind)}</code>\n` +
+        `🆔 Chat ID: <code>${params.chatId}</code>\n` +
+        `🔁 Tổng số lần thử: ${params.retryCount + 1}`;
+
+    try {
+        await sendMessageSingleAttempt(GROUP_NOTI_PAYMENT, text, { parse_mode: 'HTML' });
+    } catch (err) {
+        console.error('[Outbox] Không thể gửi thông báo phục hồi về Admin:', formatTelegramError(err));
+    }
+}
+
+async function sendReliableMessage(options: {
+    chatId: number;
+    text: string;
+    extra?: Record<string, any>;
+    messageKind: OutboxMessageKind;
+    trackingUserId?: number | null;
+}): Promise<any | null> {
+    const extra = options.extra ?? {};
+    const trackingUserId = options.trackingUserId ?? null;
+
+    try {
+        // Gửi ngay (tự động retry nhanh qua Telegram.prototype.callApi)
+        const sentMsg = await bot.telegram.sendMessage(options.chatId, options.text, extra);
+        await applyPostSendTracking(options.messageKind, trackingUserId, sentMsg.message_id);
+        return sentMsg;
+    } catch (err: any) {
+        const errorText = formatTelegramError(err);
+        const isPermanent = isPermanentTelegramError(err);
+
+        console.error(
+            `[ReliableSend] Gửi thất bại (${options.messageKind}) tới ${options.chatId} | permanent=${isPermanent} | err=${errorText}`
+        );
+
+        let outboxId: number | null = null;
+        try {
+            if (isPermanent) {
+                const insertRes = await pool.query(
+                    `INSERT INTO telegram_outbox
+                        (chat_id, message_text, extra_options, message_kind, tracking_user_id, status, retry_count, last_error, admin_notified)
+                     VALUES ($1, $2, $3::jsonb, $4, $5, 'failed_permanent', 1, $6, FALSE)
+                     RETURNING id`,
+                    [
+                        options.chatId,
+                        options.text,
+                        JSON.stringify(extra),
+                        options.messageKind,
+                        trackingUserId,
+                        errorText,
+                    ]
+                );
+                outboxId = insertRes.rows[0]?.id ?? null;
+            } else {
+                const insertRes = await pool.query(
+                    `INSERT INTO telegram_outbox
+                        (chat_id, message_text, extra_options, message_kind, tracking_user_id, status, retry_count, last_error, next_retry_at)
+                     VALUES ($1, $2, $3::jsonb, $4, $5, 'pending', 1, $6, NOW() + INTERVAL '5 seconds')
+                     RETURNING id`,
+                    [
+                        options.chatId,
+                        options.text,
+                        JSON.stringify(extra),
+                        options.messageKind,
+                        trackingUserId,
+                        errorText,
+                    ]
+                );
+                outboxId = insertRes.rows[0]?.id ?? null;
+                console.log(
+                    `[Outbox] Đã lưu tin nhắn #${outboxId} (${options.messageKind}) vào DB để tự động gửi lại cho tới khi thành công.`
+                );
+            }
+        } catch (dbErr) {
+            console.error('[Outbox] Lỗi khi lưu tin nhắn vào PostgreSQL:', dbErr);
+        }
+
+        if (isPermanent) {
+            const notified = await notifyAdminOutboxIssue({
+                outboxId,
+                chatId: options.chatId,
+                messageKind: options.messageKind,
+                retryCount: 1,
+                errorText,
+                isPermanent: true,
+            });
+            if (notified && outboxId) {
+                await pool.query('UPDATE telegram_outbox SET admin_notified = TRUE WHERE id = $1', [outboxId]).catch(() => { });
+            }
+        }
+
+        return null;
+    }
+}
+
+async function processOutboxQueue(): Promise<void> {
+    if (isOutboxProcessing) return;
+    isOutboxProcessing = true;
+
+    try {
+        const res = await pool.query(
+            `SELECT id, chat_id, message_text, extra_options, message_kind, tracking_user_id, retry_count, admin_notified
+             FROM telegram_outbox
+             WHERE status = 'pending' AND next_retry_at <= NOW()
+             ORDER BY id ASC
+             LIMIT 20`
+        );
+
+        for (const row of res.rows) {
+            const outboxId = Number(row.id);
+            const chatId = Number(row.chat_id);
+            const messageKind = row.message_kind as OutboxMessageKind;
+            const trackingUserId = row.tracking_user_id !== null ? Number(row.tracking_user_id) : null;
+            const currentRetryCount = Number(row.retry_count) || 0;
+            const extra =
+                typeof row.extra_options === 'string'
+                    ? JSON.parse(row.extra_options)
+                    : row.extra_options || {};
+
+            try {
+                const sentMsg = await sendMessageSingleAttempt(chatId, row.message_text, extra);
+
+                await pool.query(
+                    `UPDATE telegram_outbox
+                     SET status = 'sent', sent_at = NOW(), last_error = NULL
+                     WHERE id = $1`,
+                    [outboxId]
+                );
+
+                await applyPostSendTracking(messageKind, trackingUserId, sentMsg.message_id);
+
+                console.log(
+                    `[Outbox] ✅ Đã gửi thành công tin nhắn #${outboxId} (${messageKind}) tới ${chatId} sau ${currentRetryCount + 1} lần thử.`
+                );
+
+                if (row.admin_notified) {
+                    await notifyAdminOutboxRecovered({
+                        outboxId,
+                        chatId,
+                        messageKind,
+                        retryCount: currentRetryCount,
+                    });
+                }
+            } catch (err: any) {
+                const nextRetryCount = currentRetryCount + 1;
+                const errorText = formatTelegramError(err);
+
+                if (isPermanentTelegramError(err)) {
+                    console.error(
+                        `[Outbox] ❌ Dừng retry vĩnh viễn tin nhắn #${outboxId} (${messageKind}) tới ${chatId}: ${errorText}`
+                    );
+                    let notified = Boolean(row.admin_notified);
+                    if (!notified) {
+                        notified = await notifyAdminOutboxIssue({
+                            outboxId,
+                            chatId,
+                            messageKind,
+                            retryCount: nextRetryCount,
+                            errorText,
+                            isPermanent: true,
+                        });
+                    }
+                    await pool.query(
+                        `UPDATE telegram_outbox
+                         SET status = 'failed_permanent', retry_count = $1, last_error = $2, admin_notified = $3
+                         WHERE id = $4`,
+                        [nextRetryCount, errorText, notified, outboxId]
+                    );
+                } else {
+                    const retryAfterMs = getRetryAfterMs(err);
+                    const delaySeconds = retryAfterMs
+                        ? Math.ceil(retryAfterMs / 1000)
+                        : Math.min(OUTBOX_MAX_BACKOFF_SECONDS, 5 * Math.pow(2, Math.min(nextRetryCount - 1, 6)));
+
+                    console.warn(
+                        `[Outbox] ⏳ Tin nhắn #${outboxId} (${messageKind}) tới ${chatId} thất bại lần ${nextRetryCount} (${errorText}). Sẽ thử lại sau ${delaySeconds}s.`
+                    );
+
+                    let notified = Boolean(row.admin_notified);
+                    if (!notified && nextRetryCount >= OUTBOX_ADMIN_ALERT_RETRY_THRESHOLD) {
+                        notified = await notifyAdminOutboxIssue({
+                            outboxId,
+                            chatId,
+                            messageKind,
+                            retryCount: nextRetryCount,
+                            errorText,
+                            isPermanent: false,
+                        });
+                    }
+
+                    await pool.query(
+                        `UPDATE telegram_outbox
+                         SET retry_count = $1,
+                             last_error = $2,
+                             admin_notified = $3,
+                             next_retry_at = NOW() + ($4 * INTERVAL '1 second')
+                         WHERE id = $5`,
+                        [nextRetryCount, errorText, notified, delaySeconds, outboxId]
+                    );
+                }
+            }
+
+            // Giãn cách nhẹ giữa các tin nhắn trong outbox để tránh rate-limit
+            await sleep(200);
+        }
+    } catch (error) {
+        console.error('[Outbox] Lỗi khi quét hàng đợi telegram_outbox:', error);
+    } finally {
+        isOutboxProcessing = false;
+    }
+}
+
+function startOutboxWorker(): void {
+    if (outboxWorkerTimer) return;
+    // Chạy ngay lập tức 1 lần khi bot bật lên để gửi nốt tin nhắn tồn đọng sau khi PM2 restart
+    void processOutboxQueue();
+    outboxWorkerTimer = setInterval(() => {
+        void processOutboxQueue();
+    }, OUTBOX_POLL_INTERVAL_MS);
+    console.log(`🔄 Đã khởi động Outbox Retry Worker (quét mỗi ${OUTBOX_POLL_INTERVAL_MS / 1000}s).`);
+}
+
+function stopOutboxWorker(): void {
+    if (outboxWorkerTimer) {
+        clearInterval(outboxWorkerTimer);
+        outboxWorkerTimer = null;
+    }
+}
+
 pool.connect()
-    .then(() => {
+    .then(async (client) => {
+        client.release();
         console.log("Connected to PostgreSQL database successfully!");
-        loadAllAlbumsData();
+        await loadAllAlbumsData();
+        await initOutboxTable();
+        startOutboxWorker();
     })
     .catch((err) => console.error("Failed to connect to PostgreSQL database:", err));
 
@@ -300,11 +856,19 @@ async function sendPurchaseReportToAdmin(customerId: number, defaultName: string
             `🆔 ID: ${customerId}\n` +
             `🎥 Album mua: \n${albumText}`;
 
-        await bot.telegram.sendMessage(GROUP_NOTI_PAYMENT, message);
+        await sendReliableMessage({
+            chatId: GROUP_NOTI_PAYMENT,
+            text: message,
+            messageKind: 'admin_report',
+        });
 
         const currentTxCount = await getMonthlyTransactionCount();
         if (currentTxCount == 97) {
-            await bot.telegram.sendMessage(GROUP_NOTI_PAYMENT, "⚠️ Cảnh báo: Số lượng giao dịch tháng này đã đạt 97/100. Hãy kiểm tra và chuẩn bị cho việc reset số lượng giao dịch!");
+            await sendReliableMessage({
+                chatId: GROUP_NOTI_PAYMENT,
+                text: "⚠️ Cảnh báo: Số lượng giao dịch tháng này đã đạt 97/100. Hãy kiểm tra và chuẩn bị cho việc reset số lượng giao dịch!",
+                messageKind: 'admin_tx_alert',
+            });
         }
 
     } catch (error) {
@@ -907,18 +1471,21 @@ bot.action(/buy_album_(.+)/, async (ctx) => {
         const link1Text = link1Raw ? link1Raw : "Link này pé chưa cập nhật";
         const link2Text = link2Raw ? link2Raw : "Link này pé chưa cập nhật";
 
-        const successMsg = await ctx.reply(
-            `🎉 <b>MUA THÀNH CÔNG BẰNG VÍ SỐ DƯ!</b> \n\n` +
-            `Số dư ví của anh đã tự động khấu trừ ${albumPriceNum.toLocaleString()}đ.\n` +
-            `💳 Số dư hiện tại còn lại: <b>${remainingBalance.toLocaleString()}đ</b>.\n\n` +
-            `🎁 <b>Link Album của anh đây ạ:</b>\n` +
-            `💿 Album: <b>${targetAlbum.title}</b>\n` +
-            `🔗 Link 1: ${link1Text}\n` +
-            `🔗 Link 2: ${link2Text}\n\n` +
-            `Cảm ơn anh iu đã ủng hộ pé nhé! ~ ❤️❤️`,
-            { parse_mode: 'HTML' }
-        );
-        await addAlbumLinkMessageId(chatId, successMsg.message_id);
+        await sendReliableMessage({
+            chatId,
+            text:
+                `🎉 <b>MUA THÀNH CÔNG BẰNG VÍ SỐ DƯ!</b> \n\n` +
+                `Số dư ví của anh đã tự động khấu trừ ${albumPriceNum.toLocaleString()}đ.\n` +
+                `💳 Số dư hiện tại còn lại: <b>${remainingBalance.toLocaleString()}đ</b>.\n\n` +
+                `🎁 <b>Link Album của anh đây ạ:</b>\n` +
+                `💿 Album: <b>${targetAlbum.title}</b>\n` +
+                `🔗 Link 1: ${link1Text}\n` +
+                `🔗 Link 2: ${link2Text}\n\n` +
+                `Cảm ơn anh iu đã ủng hộ pé nhé! ~ ❤️❤️`,
+            extra: { parse_mode: 'HTML' },
+            messageKind: 'album_link',
+            trackingUserId: chatId,
+        });
 
         const userFirstName = ctx.from?.first_name || "Không rõ";
         const userLastName = ctx.from?.last_name || "";
@@ -1061,8 +1628,9 @@ app.post('/webhook/bank', async (req, res) => {
                     const link1Text = link1Raw ? link1Raw : "Link này pé chưa cập nhật";
                     const link2Text = link2Raw ? link2Raw : "Link này pé chưa cập nhật";
 
-                    try {
-                        const successMsg = await bot.telegram.sendMessage(customerChatId,
+                    await sendReliableMessage({
+                        chatId: customerChatId,
+                        text:
                             `🎉 <b>Thanh toán thành công!</b> Pé đã nhận được tiền rồi ạ. \n\n` +
                             `ℹ️ Mã hóa đơn: <code>${orderCode}</code>\n` +
                             `💰 Giá trị album: ${albumPrice.toLocaleString()}đ\n` +
@@ -1073,12 +1641,10 @@ app.post('/webhook/bank', async (req, res) => {
                             `🔗 Link 1: ${link1Text}\n` +
                             `🔗 Link 2: ${link2Text}\n\n` +
                             `Cảm ơn anh iu đã ủng hộ pé nhé! ~ ❤️❤️`,
-                            { parse_mode: 'HTML' }
-                        );
-                        await addAlbumLinkMessageId(customerChatId, successMsg.message_id);
-                    } catch (err: any) {
-                        console.error(err);
-                    }
+                        extra: { parse_mode: 'HTML' },
+                        messageKind: 'album_link',
+                        trackingUserId: customerChatId,
+                    });
 
                     await sendPurchaseReportToAdmin(customerChatId);
                     await clearPendingOrder(customerChatId);
@@ -1086,24 +1652,18 @@ app.post('/webhook/bank', async (req, res) => {
                 } else {
                     const shortAmount = albumPrice - newTotalBalance;
 
-                    let sentWarnMsg = null;
-                    try {
-                        sentWarnMsg = await bot.telegram.sendMessage(customerChatId,
+                    await sendReliableMessage({
+                        chatId: customerChatId,
+                        text:
                             `⚠️ *CẢNH BÁO: CHUYỂN KHOẢN THIẾU TIỀN* \n\n` +
                             `Hệ thống nhận được số tiền: *${actualPaid.toLocaleString()}đ* từ hóa đơn \`${orderCode}\`.\n` +
                             `💳 Tổng tiền trong ví hiện tại của anh: *${newTotalBalance.toLocaleString()}đ*.\n` +
                             `❌ Anh vẫn còn thiếu *${shortAmount.toLocaleString()}đ* nữa mới đủ mua album.\n\n` +
                             `👉 *Biện pháp:* Anh vui lòng chuyển khoản thêm đúng số tiền thiếu (*${shortAmount.toLocaleString()}đ*) và nhớ **giữ nguyên nội dung chuyển khoản là:** \`${orderCode}\` để hệ thống tự động cộng dồn đủ tiền nhe anh!`,
-                            { parse_mode: 'Markdown' }
-                        );
-                    } catch (err: any) {
-                        console.error(err);
-                    }
-
-                    if (sentWarnMsg) {
-                        await addWarnMessageId(customerChatId, sentWarnMsg.message_id);
-                        await addSystemMessageId(customerChatId, sentWarnMsg.message_id);
-                    }
+                        extra: { parse_mode: 'Markdown' },
+                        messageKind: 'payment_warn',
+                        trackingUserId: customerChatId,
+                    });
                 }
             }
         } catch (error) {
@@ -1183,8 +1743,9 @@ app.post('/webhook/bank', async (req, res) => {
                     const link1Text = link1Raw ? link1Raw : "Link này pé chưa cập nhật";
                     const link2Text = link2Raw ? link2Raw : "Link này pé chưa cập nhật";
 
-                    try {
-                        const successMsg = await bot.telegram.sendMessage(customerChatId,
+                    await sendReliableMessage({
+                        chatId: customerChatId,
+                        text:
                             `🎉 <b>Thanh toán thành công!</b> Pé đã nhận được tiền rồi ạ. \n\n` +
                             `ℹ️ Mã hóa đơn: <code>${orderCode}</code>\n` +
                             `💰 Giá trị album: ${albumPrice.toLocaleString()}đ\n` +
@@ -1195,12 +1756,10 @@ app.post('/webhook/bank', async (req, res) => {
                             `🔗 Link 1: ${link1Text}\n` +
                             `🔗 Link 2: ${link2Text}\n\n` +
                             `Cảm ơn anh iu đã ủng hộ pé nhé! ~ ❤️❤️`,
-                            { parse_mode: 'HTML' }
-                        );
-                        await addAlbumLinkMessageId(customerChatId, successMsg.message_id);
-                    } catch (err: any) {
-                        console.error("Lỗi gửi link album webhook:", err);
-                    }
+                        extra: { parse_mode: 'HTML' },
+                        messageKind: 'album_link',
+                        trackingUserId: customerChatId,
+                    });
 
                     await sendPurchaseReportToAdmin(customerChatId);
                     await clearPendingOrder(customerChatId);
@@ -1208,24 +1767,18 @@ app.post('/webhook/bank', async (req, res) => {
                 } else {
                     const shortAmount = albumPrice - newTotalBalance;
 
-                    let sentWarnMsg = null;
-                    try {
-                        sentWarnMsg = await bot.telegram.sendMessage(customerChatId,
+                    await sendReliableMessage({
+                        chatId: customerChatId,
+                        text:
                             `⚠️ *CẢNH BÁO: CHUYỂN KHOẢN THIẾU TIỀN Hoặc SAI SỐ LƯỢNG* \n\n` +
                             `Hệ thống nhận được số tiền: *${actualPaid.toLocaleString()}đ* từ hóa đơn \`${orderCode}\`.\n` +
                             `💳 Tổng tiền trong ví hiện tại của anh: *${newTotalBalance.toLocaleString()}đ*.\n` +
                             `❌ Anh vẫn còn thiếu *${shortAmount.toLocaleString()}đ* nữa mới đủ mua album.\n\n` +
                             `👉 *Biện pháp:* Anh vui lòng chuyển khoản thêm đúng số tiền thiếu (*${shortAmount.toLocaleString()}đ*) và nhớ **giữ nguyên nội dung chuyển khoản là:** \`${orderCode}\` để hệ thống tự động cộng dồn đủ tiền nhe anh!`,
-                            { parse_mode: 'Markdown' }
-                        );
-                    } catch (err: any) {
-                        console.error("Lỗi gửi cảnh báo thiếu tiền webhook:", err);
-                    }
-
-                    if (sentWarnMsg) {
-                        await addWarnMessageId(customerChatId, sentWarnMsg.message_id);
-                        await addSystemMessageId(customerChatId, sentWarnMsg.message_id);
-                    }
+                        extra: { parse_mode: 'Markdown' },
+                        messageKind: 'payment_warn',
+                        trackingUserId: customerChatId,
+                    });
                 }
             }
         } catch (error) {
@@ -1583,8 +2136,16 @@ bot.command('broadcast', async (ctx) => {
         (async () => {
             let successCount = 0;
             let failCount = 0;
+            let retriedSuccessCount = 0;
             let batchCounter = 0;
             let currentBatchNames: string[] = [];
+            let retryQueue: Array<{ user_id: number; safeName: string }> = [];
+
+            const broadcastReplyMarkup = {
+                inline_keyboard: [
+                    [{ text: 'Menu', url: 'https://t.me/NyxumeiBot?start=1' }]
+                ]
+            };
 
             for (const user of users) {
                 let rawName = (user.full_name || '').trim() || 'anh';
@@ -1598,13 +2159,9 @@ bot.command('broadcast', async (ctx) => {
                 try {
                     const broadcastText = rawTemplate.replace(/\{name\}/g, `<b>${safeName}</b>`);
 
-                    const sentMsg = await ctx.telegram.sendMessage(user.user_id, broadcastText, {
+                    const sentMsg = await bot.telegram.sendMessage(user.user_id, broadcastText, {
                         parse_mode: 'HTML',
-                        reply_markup: {
-                            inline_keyboard: [
-                                [{ text: 'Menu', url: 'https://t.me/NyxumeiBot?start=1' }]
-                            ]
-                        }
+                        reply_markup: broadcastReplyMarkup
                     });
 
                     if (typeof addSystemMessageId === 'function') {
@@ -1614,11 +2171,15 @@ bot.command('broadcast', async (ctx) => {
                     successCount++;
                     currentBatchNames.push(safeName);
                 } catch (err: any) {
-                    failCount++;
-                    // Nếu Telegram trả mã lỗi 429 (Too Many Requests), dừng chờ theo yêu cầu của Telegram
-                    if (err?.response?.error_code === 429) {
-                        const retryAfter = err?.response?.parameters?.retry_after || 5;
-                        await new Promise(r => setTimeout(r, retryAfter * 1000));
+                    if (isRetryableTelegramError(err)) {
+                        retryQueue.push({ user_id: Number(user.user_id), safeName });
+                        console.warn(`[Broadcast] Tạm hoãn user ${user.user_id} do lỗi mạng (${formatTelegramError(err)}), sẽ tự động gửi lại.`);
+                        const retryAfterMs = getRetryAfterMs(err);
+                        if (retryAfterMs) {
+                            await sleep(retryAfterMs);
+                        }
+                    } else {
+                        failCount++;
                     }
                 }
 
@@ -1631,11 +2192,11 @@ bot.command('broadcast', async (ctx) => {
                         const progressText = `📨 <b>Đã gửi thành công cho đợt (${successCount}/${users.length}):</b>\n\n${listNames}\n\n<i>(Tin nhắn này sẽ tự hủy sau 1 phút)</i>`;
 
                         try {
-                            const sentLogMsg = await ctx.telegram.sendMessage(adminId, progressText, { parse_mode: 'HTML' });
+                            const sentLogMsg = await bot.telegram.sendMessage(adminId, progressText, { parse_mode: 'HTML' });
                             
                             setTimeout(async () => {
                                 try {
-                                    await ctx.telegram.deleteMessage(adminId, sentLogMsg.message_id);
+                                    await bot.telegram.deleteMessage(adminId, sentLogMsg.message_id);
                                 } catch (e) { }
                             }, 60000);
                         } catch (e) { }
@@ -1644,10 +2205,53 @@ bot.command('broadcast', async (ctx) => {
                     }
 
                     batchCounter = 0;
-                    await new Promise(r => setTimeout(r, 1500)); // Nghỉ xả băng thông 1.5s
+                    await sleep(1500); // Nghỉ xả băng thông 1.5s
                 } else {
-                    await new Promise(r => setTimeout(r, 60)); // Giãn cách 60ms
+                    await sleep(60); // Giãn cách 60ms
                 }
+            }
+
+            // Tự động retry các user bị lỗi mạng tạm thời (ETIMEDOUT / 429 / 5xx) cho đến khi gửi xong hoặc lỗi vĩnh viễn
+            let retryRound = 0;
+            while (retryQueue.length > 0) {
+                retryRound++;
+                const waitMs = Math.min(60000, 5000 * retryRound);
+                console.log(`[Broadcast] Vòng gửi lại #${retryRound} cho ${retryQueue.length} user sau ${waitMs / 1000}s...`);
+                await sleep(waitMs);
+
+                const nextRetryQueue: Array<{ user_id: number; safeName: string }> = [];
+
+                for (const item of retryQueue) {
+                    try {
+                        const broadcastText = rawTemplate.replace(/\{name\}/g, `<b>${item.safeName}</b>`);
+                        const sentMsg = await bot.telegram.sendMessage(item.user_id, broadcastText, {
+                            parse_mode: 'HTML',
+                            reply_markup: broadcastReplyMarkup
+                        });
+
+                        if (typeof addSystemMessageId === 'function') {
+                            await addSystemMessageId(item.user_id, sentMsg.message_id);
+                        }
+
+                        successCount++;
+                        retriedSuccessCount++;
+                        currentBatchNames.push(item.safeName);
+                    } catch (err: any) {
+                        if (isRetryableTelegramError(err)) {
+                            nextRetryQueue.push(item);
+                            const retryAfterMs = getRetryAfterMs(err);
+                            if (retryAfterMs) {
+                                await sleep(retryAfterMs);
+                            }
+                        } else {
+                            failCount++;
+                        }
+                    }
+
+                    await sleep(150);
+                }
+
+                retryQueue = nextRetryQueue;
             }
 
             // Gửi nốt danh sách đợt cuối cùng nếu còn sót
@@ -1655,22 +2259,22 @@ bot.command('broadcast', async (ctx) => {
                 const listNames = currentBatchNames.map((n, idx) => `${idx + 1}. ${n}`).join('\n');
                 const progressText = `📨 <b>Đã gửi thành công cho đợt cuối (${successCount}/${users.length}):</b>\n\n${listNames}\n\n<i>(Tin nhắn này sẽ tự hủy sau 1 phút)</i>`;
                 try {
-                    const sentLogMsg = await ctx.telegram.sendMessage(adminId, progressText, { parse_mode: 'HTML' });
+                    const sentLogMsg = await bot.telegram.sendMessage(adminId, progressText, { parse_mode: 'HTML' });
                     setTimeout(async () => {
                         try {
-                            await ctx.telegram.deleteMessage(adminId, sentLogMsg.message_id);
+                            await bot.telegram.deleteMessage(adminId, sentLogMsg.message_id);
                         } catch (e) { }
                     }, 60000);
                 } catch (e) { }
             }
 
             // Báo cáo tổng kết hoàn thành chiến dịch
-            await ctx.telegram.sendMessage(
+            await bot.telegram.sendMessage(
                 adminId,
                 `✅ <b>Hoàn tất toàn bộ chiến dịch broadcast!</b>\n\n` +
                 `- Tổng số khách: ${users.length}\n` +
-                `- Gửi thành công: ${successCount}\n` +
-                `- Thất bại (đã chặn bot/lỗi): ${failCount}`,
+                `- Gửi thành công: ${successCount}` + (retriedSuccessCount > 0 ? ` (trong đó retry thành công: ${retriedSuccessCount})` : '') + `\n` +
+                `- Thất bại (đã chặn bot/lỗi vĩnh viễn): ${failCount}`,
                 { parse_mode: 'HTML' }
             );
 
@@ -1892,5 +2496,11 @@ process.on('unhandledRejection', (reason, promise) => {
     console.error(reason, promise);
 });
 
-process.once('SIGINT', () => bot.stop('SIGINT'));
-process.once('SIGTERM', () => bot.stop('SIGTERM'));
+process.once('SIGINT', () => {
+    stopOutboxWorker();
+    bot.stop('SIGINT');
+});
+process.once('SIGTERM', () => {
+    stopOutboxWorker();
+    bot.stop('SIGTERM');
+});
